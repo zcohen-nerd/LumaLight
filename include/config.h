@@ -70,9 +70,16 @@
 
 // While in portal mode WITH saved credentials (i.e., we fell back here after
 // a failed connect), retry the saved network this often. This is what
-// recovers the lamp automatically after a router reboot. Retries are
-// skipped while a phone is connected to the setup AP.
+// recovers the lamp automatically after a router reboot. A phone merely
+// joined to the setup AP doesn't hold retries off (phones rejoin known
+// networks by themselves), but someone using the setup page does.
 #define WIFI_PORTAL_RETRY_MS    60000
+#define WIFI_PORTAL_IN_USE_MS   180000      // Wait after the last use of the page
+
+// While WiFi credentials are saved, the portal only accepts changes this soon
+// after someone touched the lamp. The setup AP password is public, so this is
+// what stops a passer-by from reconfiguring the lamp during a WiFi outage.
+#define PORTAL_TOUCH_CONFIRM_MS 60000
 
 // =============================================================================
 // MQTT CONFIGURATION
@@ -84,8 +91,10 @@
 #define MQTT_PORT               8883        // TLS port
 
 // MQTT timing
-#define MQTT_RECONNECT_MS       5000        // Time between reconnect attempts
+#define MQTT_RECONNECT_MS       5000        // Wait after the first failed connection attempt
+#define MQTT_RECONNECT_MAX_MS   60000       // Wait doubles per failure up to this
 #define MQTT_HEARTBEAT_MS       30000       // Heartbeat publish interval (30 sec)
+#define MQTT_OFFLINE_CUE_MS     30000       // Show the offline pulse after this long without the broker
 #define MQTT_BUFFER_SIZE        256         // PubSubClient buffer size
 
 // =============================================================================
@@ -94,6 +103,8 @@
 // The OTA hostname is the device name; the password comes from the setup
 // portal (NVS) or the secrets.h fallback. With no password configured,
 // OTA is disabled entirely.
+
+#define OTA_ERROR_SHOW_MS       3000        // How long a failed update shows red
 
 // =============================================================================
 // LED HARDWARE CONFIGURATION
@@ -130,11 +141,13 @@
 // Gesture timing (milliseconds)
 #define TOUCH_TAP_MAX_MS        500         // Max duration for a tap (500ms is comfortable)
 #define TOUCH_DOUBLE_WINDOW_MS  400         // Window for double-tap detection
-#define TOUCH_VERY_LONG_MS      5000        // Hold duration to clear WiFi creds (5 sec)
+#define TOUCH_VERY_LONG_MS      5000        // Hold, then release, to clear WiFi creds (5 sec)
+#define TOUCH_VERY_LONG_CONFIRM_MS 300      // Pad must stay clear this long after that release
+#define TOUCH_MAX_GAP_MS        1000        // Discard a touch if sampling stalled longer than this
 
 // Stuck-touch recovery: if TOUCHING persists this long, assume baseline drift
-// and force a re-baseline. MUST be longer than TOUCH_VERY_LONG_MS or the
-// very-long-press gesture can never fire (enforced by static_assert).
+// and force a re-baseline. Also the deadline for releasing a very long press,
+// so it MUST be longer than TOUCH_VERY_LONG_MS (enforced by static_assert).
 #define TOUCH_STUCK_RESET_MS    8000
 
 // Debug output

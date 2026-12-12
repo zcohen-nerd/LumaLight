@@ -8,7 +8,8 @@
  * Gestures detected:
  *   - singleTap()     : Quick touch (< TOUCH_TAP_MAX_MS, default 500ms)
  *   - doubleTap()     : Two quick taps within TOUCH_DOUBLE_WINDOW_MS
- *   - veryLongPress() : Hold for TOUCH_VERY_LONG_MS (default 5s, clears WiFi creds)
+ *   - veryLongPress() : Hold for TOUCH_VERY_LONG_MS (default 5s), then let go
+ *                       before TOUCH_STUCK_RESET_MS (default 8s)
  * 
  * Usage:
  *   Touch::init();      // Call once in setup()
@@ -48,10 +49,22 @@ namespace Touch {
     bool doubleTap();
 
     /**
-     * Check if a very long press was detected (~5 seconds).
+     * Check if a very long press (~5 seconds) was completed by letting go.
      * Used to trigger the WiFi credential clear.
      * @return true once per very-long-press event (clears after read)
      */
     bool veryLongPress();
+
+    /**
+     * Check if the pad has been held long enough that letting go now
+     * completes a very long press. Used to show the "release now" cue.
+     */
+    bool veryLongPressArmed();
+
+    /**
+     * Check if the pad was touched in the last `ms` milliseconds.
+     * Proves someone is physically at the lamp.
+     */
+    bool touchedWithin(unsigned long ms);
 
 }

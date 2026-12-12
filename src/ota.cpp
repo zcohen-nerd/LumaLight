@@ -14,7 +14,7 @@
  *   - Blue: Update starting
  *   - Cyan (increasing): Progress indicator
  *   - Green flash: Success
- *   - Red flash: Error
+ *   - Red for a few seconds: Error (not shown for a wrong password)
  * 
  * =============================================================================
  */
@@ -30,6 +30,8 @@ namespace OTA {
 
     static bool initialized = false;
     static bool updateInProgress = false;
+    static bool errorShowing = false;
+    static unsigned long errorTime = 0;
 
     void init() {
         if (initialized) return;
@@ -98,13 +100,21 @@ namespace OTA {
             updateInProgress = false;
             Serial.printf("[OTA] Error: ");
 
-            // Solid red to signal failure (non-blocking: no delay in callback)
-            Leds::setAll(255, 0, 0);
-            Leds::update();
-
+            // A wrong password never started an update, and anyone on the
+            // network can send one, so don't disturb the lamp for it.
             if (error == OTA_AUTH_ERROR) {
                 Serial.println("Auth Failed");
-            } else if (error == OTA_BEGIN_ERROR) {
+                return;
+            }
+
+            // Solid red to signal failure (non-blocking: no delay in callback).
+            // main.cpp restores the color once isShowingError() ends.
+            Leds::setAll(255, 0, 0);
+            Leds::update();
+            errorShowing = true;
+            errorTime = millis();
+
+            if (error == OTA_BEGIN_ERROR) {
                 Serial.println("Begin Failed");
             } else if (error == OTA_CONNECT_ERROR) {
                 Serial.println("Connect Failed");
@@ -129,6 +139,13 @@ namespace OTA {
 
     bool isUpdateInProgress() {
         return updateInProgress;
+    }
+
+    bool isShowingError() {
+        if (errorShowing && millis() - errorTime >= OTA_ERROR_SHOW_MS) {
+            errorShowing = false;
+        }
+        return errorShowing;
     }
 }
 

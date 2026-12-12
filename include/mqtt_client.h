@@ -7,10 +7,10 @@
  * 
  * Features:
  *   - TLS-secured connection to HiveMQ Cloud (port 8883)
- *   - Automatic reconnection with backoff
+ *   - Automatic reconnection with backoff, in a background task
  *   - Color synchronization between paired lamps
  *   - Heartbeat publishing for presence detection
- *   - Echo suppression (ignores own messages)
+ *   - Changes made offline are delivered on reconnect (see color_sync.h)
  * 
  * Topics (identity from device_config.h):
  *   - lumalight/<pair id>/color        : Color sync (pub/sub)
@@ -19,7 +19,7 @@
  * Usage:
  *   Mqtt::init();           // Call after WiFi init
  *   Mqtt::loop();           // Call every loop iteration
- *   Mqtt::publishColor(r, g, b);  // Publish color change
+ *   Mqtt::publishColor(mode, r, g, b);  // Publish color change
  * 
  * =============================================================================
  */
@@ -30,11 +30,14 @@
 namespace Mqtt {
 
     /**
-     * Callback invoked when a color arrives from the paired lamp.
+     * Callback invoked (from loop()) when this lamp should show a new color.
      * modeIndex is the sender's color-mode index (0..COLOR_MODE_COUNT-1),
-     * or -1 if the message carried no valid mode.
+     * or -1 if the message carried no valid mode. `own` is true when this lamp
+     * sent the color itself, e.g. the pair's last color restored after a reboot.
+     * `replay` is true when it is probably the broker repeating the last color
+     * after a (re)connect rather than a change made just now.
      */
-    typedef void (*ColorCallback)(int modeIndex, uint8_t r, uint8_t g, uint8_t b);
+    typedef void (*ColorCallback)(int modeIndex, uint8_t r, uint8_t g, uint8_t b, bool own, bool replay);
 
     /**
      * Register the handler for colors received from the paired lamp.
@@ -49,13 +52,14 @@ namespace Mqtt {
     void init();
 
     /**
-     * Process MQTT events and handle reconnection.
+     * Deliver received colors to the callback.
      * Call this every loop iteration. Non-blocking.
      */
     void loop();
 
     /**
-     * Publish a color change to paired lamps.
+     * Queue a color change for the paired lamps. Returns immediately; if the
+     * broker is unreachable, the latest change is sent once it is back.
      * @param mode Color-mode index this color corresponds to
      * @param r Red component (0-255)
      * @param g Green component (0-255)
@@ -68,5 +72,10 @@ namespace Mqtt {
      * @return true if connected to broker
      */
     bool isConnected();
+
+    /**
+     * Check if sync is configured and running (connected or not).
+     */
+    bool isEnabled();
 
 }

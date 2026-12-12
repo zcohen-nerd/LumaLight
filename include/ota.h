@@ -52,5 +52,11 @@ namespace OTA {
      */
     bool isUpdateInProgress();
 
+    /**
+     * Check if the LEDs are showing a failed update (a few seconds of red).
+     * The caller should restore the normal display once this turns false.
+     */
+    bool isShowingError();
+
 }
 

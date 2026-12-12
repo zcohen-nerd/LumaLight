@@ -2,6 +2,7 @@
 #include "leds.h"
 #include "config.h"
 #include "device_config.h"
+#include "touch.h"
 #include <ArduinoJson.h>
 
 namespace WifiProv {
@@ -31,9 +32,10 @@ namespace WifiProv {
 
     // Portal-with-saved-creds fallback: retry the saved network periodically
     // so a transient outage (router reboot) doesn't strand the lamp in the
-    // portal until someone power-cycles it. Any portal HTTP activity or a
-    // client on the setup AP defers the retry.
-    static unsigned long lastPortalActivity = 0;
+    // portal until someone power-cycles it. Use of the setup page defers the
+    // retry; see notePortalUse().
+    static unsigned long portalWaitStart = 0;
+    static unsigned long portalWaitMs = 0;
 
     // server.on() appends handlers on every call; register routes only once
     // even though the portal may start/stop repeatedly during retry cycles.
@@ -92,6 +94,11 @@ h3{margin:20px 0 0;padding-top:15px;border-top:1px solid #555;color:#aaa;font-si
 <script>
 const $=id=>document.getElementById(id);
 function setStatus(t){$('status').innerText=t;}
+// Tell the lamp someone is typing, so it doesn't close the portal to retry WiFi
+let lastPing=0;
+document.addEventListener('input',()=>{
+  if(Date.now()-lastPing>10000){lastPing=Date.now();fetch('/status').catch(e=>{});}
+});
 function resetBtn(){$('btn').disabled=false;$('btn').innerText='Save & Connect';}
 fetch('/config').then(r=>r.json()).then(c=>{
   if(c.device)$('dev_name').placeholder='Current: '+c.device;
@@ -193,13 +200,20 @@ $('f').addEventListener('submit',e=>{
         }
     }
 
+    // Someone is using the setup page: hold off WiFi retries for a while. Only
+    // for requests made by the page's script. Phones load "/" by themselves to
+    // probe for a captive portal, which must not keep the lamp offline.
+    static void notePortalUse() {
+        portalWaitStart = millis();
+        portalWaitMs = WIFI_PORTAL_IN_USE_MS;
+    }
+
     static void handleRoot() {
-        lastPortalActivity = millis();
         server.send(200, "text/html", HTML_PAGE);
     }
 
     static void handleScan() {
-        lastPortalActivity = millis();
+        notePortalUse();
         int n = WiFi.scanComplete();
         if (n == -2) {
             // Scan not triggered yet, trigger it
@@ -236,7 +250,15 @@ $('f').addEventListener('submit',e=>{
     }
 
     static void handleSave() {
-        lastPortalActivity = millis();
+        notePortalUse();
+
+        // First-time setup is open, but a lamp that is already set up only
+        // accepts changes from someone who can touch it.
+        if (savedSsid.length() > 0 && !Touch::touchedWithin(PORTAL_TOUCH_CONFIRM_MS)) {
+            server.send(403, "text/plain", "Tap the lamp to confirm it's you, then press Save again within a minute");
+            return;
+        }
+
         String ssid = server.arg("custom_ssid");
         if (ssid.length() == 0) ssid = server.arg("ssid");
         String pass = server.arg("pass");
@@ -307,7 +329,7 @@ $('f').addEventListener('submit',e=>{
     // Current non-secret configuration, so the setup page can show what the
     // lamp already has (secrets are reported only as set/not-set).
     static void handleConfig() {
-        lastPortalActivity = millis();
+        notePortalUse();
         JsonDocument doc;
         doc["device"] = DeviceConfig::deviceName();
         doc["pair"] = DeviceConfig::pairId();
@@ -321,7 +343,7 @@ $('f').addEventListener('submit',e=>{
     }
 
     static void handleStatus() {
-        lastPortalActivity = millis();
+        notePortalUse();
         JsonDocument doc;
         const char* phase = "idle";
         switch (testPhase) {
@@ -354,6 +376,10 @@ $('f').addEventListener('submit',e=>{
     void begin() {
         Serial.println("[Prov] Begin");
 
+        // Keep the WiFi library from saving its own copy of the credentials in
+        // flash. Must come before any other WiFi call.
+        WiFi.persistent(false);
+
         // Load creds
         String ssid = "";
         String pass = "";
@@ -381,7 +407,8 @@ $('f').addEventListener('submit',e=>{
 
     static void startPortal() {
         currentState = PROV_PORTAL;
-        lastPortalActivity = millis();
+        portalWaitStart = millis();
+        portalWaitMs = WIFI_PORTAL_RETRY_MS;
 
         WiFi.mode(WIFI_AP);
 
@@ -457,11 +484,10 @@ $('f').addEventListener('submit',e=>{
 
             // Fallback portal (saved creds exist): periodically retry the
             // saved network so the lamp recovers on its own after a router
-            // reboot. Skipped while someone is on the setup AP or recently
-            // used the portal page, so an active re-setup isn't interrupted.
+            // reboot. Waits longer if someone recently used the portal page,
+            // so an active re-setup isn't interrupted.
             if (savedSsid.length() > 0 &&
-                WiFi.softAPgetStationNum() == 0 &&
-                millis() - lastPortalActivity >= WIFI_PORTAL_RETRY_MS) {
+                millis() - portalWaitStart >= portalWaitMs) {
                 Serial.printf("[Prov] Retrying saved network '%s'...\n", savedSsid.c_str());
                 stopPortal();
                 startConnecting();
@@ -487,14 +513,14 @@ $('f').addEventListener('submit',e=>{
                         WiFi.disconnect();
                         testPhase = TEST_FAIL;
                         currentState = PROV_PORTAL;
-                        lastPortalActivity = millis();
+                        notePortalUse();
                     }
                 } else if (millis() - testStartTime > WIFI_CONNECT_TIMEOUT_MS) {
                     Serial.println("[Prov] Test connect failed. Back to portal.");
                     WiFi.disconnect();
                     testPhase = TEST_FAIL;
                     currentState = PROV_PORTAL;
-                    lastPortalActivity = millis();
+                    notePortalUse();
                 }
             } else if (testPhase == TEST_OK && millis() - testOkTime >= 4000) {
                 // Grace period so the page can display the success message
@@ -539,6 +565,12 @@ $('f').addEventListener('submit',e=>{
             prefs.end();
         } else {
             Serial.println("[Prov] ERROR: NVS open failed; could not clear credentials");
+        }
+
+        // Earlier firmware let the WiFi library keep its own copy; erase it too.
+        if (prefs.begin("nvs.net80211", false)) {
+            prefs.clear();
+            prefs.end();
         }
 
         // Visual feedback for clearing

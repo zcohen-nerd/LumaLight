@@ -71,7 +71,9 @@ The page shows the lamp's current values, and blank fields keep them — so you 
 |---------|--------|
 | Single tap | Next color (15 colors, cycles) |
 | Double tap (within 400ms) | Cycle brightness: 22 → 44 → 66 → 88 (of 255) |
-| Hold 5 seconds | Clear WiFi credentials and reboot into setup mode |
+| Hold 5 seconds, let go when the lamp blinks blue | Clear WiFi credentials and reboot into setup mode |
+
+Holding past 8 seconds cancels the reset, so something resting on the lamp can't clear its WiFi.
 
 Touch works with or without WiFi; it's only disabled during first-time setup. Color and brightness persist across reboots. Clearing WiFi does **not** clear the lamp's name, pairing, or MQTT settings — hand the lamp to a friend and they only re-enter WiFi.
 
@@ -85,14 +87,17 @@ Colors: warm orange, cyan, magenta, red, lime green, blue, yellow, white, coral,
 | Yellow after the reset window | First connection attempt in progress |
 | Green flash | WiFi connected |
 | Steady purple | First-time setup mode |
-| Red pulse on the inner ring | Offline — lamp still works locally, reconnects automatically |
+| Blinking blue while holding | Let go now to clear WiFi credentials |
+| Red pulse on the inner ring | Offline: no WiFi, or the sync server has been unreachable for 30 seconds. The lamp still works locally and reconnects automatically |
 | Blue, then cyan brightening | OTA firmware update in progress |
-| Green / red after OTA | Update succeeded / failed |
+| Green / red after OTA | Update succeeded / failed (red clears after 3 seconds) |
 
 ## Offline Behavior
 
+- Colors picked while offline are sent when the lamp reconnects (only the latest one). If both lamps changed while apart, the last one to reconnect wins.
 - WiFi drops show the inner-ring red pulse; touch keeps working and the lamp reconnects on its own.
-- If reconnection fails (router rebooting, moved houses), the lamp opens its setup AP as a fallback while retrying the saved network every 60 seconds — it recovers from a router outage without a power cycle. Retries pause while a phone is connected to the setup AP.
+- If reconnection fails (router rebooting, moved houses), the lamp opens its setup AP as a fallback while retrying the saved network every 60 seconds — it recovers from a router outage without a power cycle. Retries hold off for up to 3 minutes after someone last used the setup page.
+- During an outage the setup page only accepts changes within a minute of someone touching the lamp, so people nearby can't reconfigure it. If it asks, tap the lamp and press Save again.
 
 ## OTA Updates
 
@@ -128,10 +133,10 @@ Building several lamps and tired of typing into the portal? Copy [include/secret
 Color message:
 
 ```json
-{"mode": 3, "r": 255, "g": 0, "b": 0, "source": "Living-Room-Lamp"}
+{"mode": 3, "r": 255, "g": 0, "b": 0, "id": 2871604113, "lamp": "246F28AA1001", "source": "Living-Room-Lamp"}
 ```
 
-`mode` lets the receiver continue tap-cycling from the same position and persist it. Messages with the lamp's own `source` are ignored (echo suppression).
+`mode` lets the receiver continue tap-cycling from the same position and persist it. `id` is random per change: a lamp re-sends its change until the broker echoes that `id` back, and ignores other colors meanwhile, so all lamps settle on the last color the broker delivered (rules in [include/color_sync.h](include/color_sync.h)). `lamp` is the sender's hardware ID, which is how a lamp recognizes its own messages. `id` and `lamp` are optional for other clients.
 
 Heartbeat: `{"device": "...", "pair": "...", "version": "...", "uptime": ..., "rssi": ..., "heap": ..., "status": "online"}`.
 
@@ -148,7 +153,8 @@ LumaLight/
 │   ├── leds.h                # LED control & animations
 │   ├── touch.h               # Touch gesture detection
 │   ├── wifi_provisioning.h   # WiFi + captive setup portal
-│   ├── mqtt_client.h         # MQTT sync
+│   ├── mqtt_client.h         # MQTT sync (background task)
+│   ├── color_sync.h          # Rules for which color wins
 │   ├── ota.h                 # OTA updates
 │   └── storage.h             # NVS persistence (brightness/mode)
 ├── src/                      # Implementations (one .cpp per header + main.cpp)
@@ -159,7 +165,7 @@ LumaLight/
 
 - **Setup page says "Could not connect"** — the WiFi password is wrong or the network is out of range; fix and resubmit. ESP32 only supports 2.4GHz networks.
 - **No networks in the dropdown** — the scan polls automatically for ~20s; if it settles on "No networks found", refresh.
-- **Lamps don't sync** — both need the same pair ID, broker, and credentials. Watch serial (115200 baud) for `[MQTT]` state; `Sync not configured` means something is missing — re-open the portal (hold touch 5s) and check the current values it displays.
+- **Lamps don't sync** — both need the same pair ID, broker, and credentials. Watch serial (115200 baud) for `[MQTT]` state; `Sync not configured` means something is missing — re-open the portal (hold touch 5s, let go when it blinks blue) and check the current values it displays.
 - **OTA upload fails** — verify the lamp's IP, same-network requirement, and that both env vars are set correctly.
 - **USB flash fails** — close any serial monitor holding the COM port, replug.
 - **Touch too sensitive / unresponsive** — watch `[TOUCH]` baseline logs; adjust `TOUCH_MARGIN` in config.h.

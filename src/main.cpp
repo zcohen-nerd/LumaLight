@@ -16,7 +16,7 @@
  * Gestures:
  *   - Single tap: Cycle through color modes
  *   - Double tap: Cycle brightness levels
- *   - Very long press (5s): Clear WiFi credentials & reboot into setup
+ *   - Very long press (5s, release when it blinks blue): Clear WiFi credentials & reboot into setup
  * 
  * =============================================================================
  */
@@ -67,6 +67,16 @@ static_assert(MODE_COUNT == COLOR_MODE_COUNT, "COLOR_MODE_COUNT in config.h is o
 static_assert(BRIGHTNESS_COUNT == BRIGHTNESS_LEVEL_COUNT, "BRIGHTNESS_LEVEL_COUNT in config.h is out of sync with BRIGHTNESS_LEVELS");
 
 static unsigned long lastHeartbeat = 0;
+
+// Color the lamp is meant to show, whatever status display is on the LEDs
+static uint8_t shownR = 0, shownG = 0, shownB = 0;
+
+// Put the current color back after a status display
+static void repaint() {
+    Leds::cancelArrivalAnimation();
+    Leds::setAll(shownR, shownG, shownB);
+    Leds::update();
+}
 
 static const char* modeName(Mode m) {
     switch (m) {
@@ -148,14 +158,15 @@ static void applyMode(Mode m, bool publish = true) {
 
     Serial.printf("[MODE] Setting LEDs to RGB(%d, %d, %d)\n", r, g, b);
     
-    // Apply color locally
-    Leds::setAll(r, g, b);
-    Leds::update();
+    // Apply color locally. This is the newest color, so an arrival animation
+    // still running must not finish on top of it.
+    shownR = r; shownG = g; shownB = b;
+    repaint();
 
-    // Publish to MQTT for paired lamps (only on user action, and only if connected).
-    // Skipping the publish on reconnect prevents paired lamps from echoing colors
-    // back and forth during connection flapping.
-    if (publish && Mqtt::isConnected()) {
+    // Publish to MQTT for paired lamps, only on user action: re-applying the
+    // current color (boot, reconnect) must not override the pair's color.
+    // While offline the change is held and sent once the broker is back.
+    if (publish) {
         Serial.printf("[MODE] Publishing color to MQTT...\n");
         Mqtt::publishColor((uint8_t)m, r, g, b);
     }
@@ -163,14 +174,23 @@ static void applyMode(Mode m, bool publish = true) {
     Serial.printf("[MODE] Set to %s\n", modeName(m));
 }
 
-// Color received from the paired lamp: track and persist its mode so taps
-// continue from it and a reboot restores it, then show the arrival animation.
-static void onRemoteColor(int modeIndex, uint8_t r, uint8_t g, uint8_t b) {
+// Color received from the broker: track and persist its mode so taps continue
+// from it and a reboot restores it, then show it. The arrival animation means
+// "your partner just did something", so it is skipped for our own color and
+// when a reconnect only repeats the color we already show.
+static void onRemoteColor(int modeIndex, uint8_t r, uint8_t g, uint8_t b, bool own, bool replay) {
+    bool sameColor = (r == shownR && g == shownG && b == shownB);
+    shownR = r; shownG = g; shownB = b;
+
     if (modeIndex >= 0 && modeIndex < MODE_COUNT) {
         currentMode = static_cast<Mode>(modeIndex);
         Storage::saveColorMode((uint8_t)currentMode);
     }
-    Leds::playArrivalAnimation(r, g, b);
+    if (own || (replay && sameColor)) {
+        repaint();
+    } else {
+        Leds::playArrivalAnimation(r, g, b);
+    }
 }
 
 static void nextMode() {
@@ -313,7 +333,7 @@ void setup() {
     if (WifiProv::inPortalMode() && !WifiProv::hasSavedCreds()) {
         WifiProv::refreshLeds();
     } else {
-        applyMode(currentMode);
+        applyMode(currentMode, /*publish=*/false);
     }
 }
 
@@ -323,6 +343,9 @@ void setup() {
 static bool wasConnected = false;       // Track connection state changes
 static bool everConnected = false;      // True once WiFi has connected since boot
 static bool wasFallbackPortal = false;  // Track portal-with-saved-creds transitions
+static bool wasResetArmed = false;      // Track the "release to clear WiFi" cue
+static bool wasOtaError = false;        // Track the failed-update display
+static unsigned long lastSyncOk = 0;    // Last time sync was working (or WiFi came up)
 
 void loop() {
     // Always update touch and wifi provisioning state machines
@@ -344,19 +367,32 @@ void loop() {
     bool fallbackPortal = WifiProv::inPortalMode() && WifiProv::hasSavedCreds();
 
     if (connected) {
-        // If we just connected, re-apply the current color mode
+        // If we just connected, put the current color back
         if (!wasConnected) {
             wasConnected = true;
             everConnected = true;
+            lastSyncOk = millis();
             Leds::stopOfflineIndicator();
-            Serial.println("[BOOT] WiFi connected - applying saved color mode");
+            Serial.println("[BOOT] WiFi connected - restoring color");
             Serial.printf("[BOOT] Current mode is: %s\n", modeName(currentMode));
-            applyMode(currentMode, /*publish=*/false);
+            repaint();
         }
 
         // Service network-dependent modules
         Mqtt::loop();
         OTA::loop();
+
+        // WiFi is fine but the sync server isn't: show the same offline pulse,
+        // after a grace period so brief reconnects stay invisible.
+        if (!Mqtt::isEnabled() || Mqtt::isConnected()) {
+            lastSyncOk = millis();
+            if (Leds::isOfflineIndicatorActive()) {
+                Leds::stopOfflineIndicator();
+                repaint();
+            }
+        } else if (millis() - lastSyncOk >= MQTT_OFFLINE_CUE_MS) {
+            Leds::startOfflineIndicator();
+        }
 
         // If OTA is active, keep CPU focused on OTA handler
         if (OTA::isUpdateInProgress()) {
@@ -368,7 +404,7 @@ void loop() {
         // Just fell back to the portal with saved creds: restore the color
         // display (the failed connect attempt may have painted status colors).
         if (fallbackPortal && !wasFallbackPortal) {
-            applyMode(currentMode, /*publish=*/false);
+            repaint();
         }
 
         // Offline but provisioned: show the subtle offline pulse. Skipped
@@ -379,6 +415,30 @@ void loop() {
         }
     }
     wasFallbackPortal = fallbackPortal;
+
+    // Hold-to-reset cue: blinking blue means letting go now clears WiFi (solid
+    // blue would be invisible in the blue color mode). If the hold runs too
+    // long instead (stuck pad), go back to the normal display.
+    bool resetArmed = Touch::veryLongPressArmed();
+    if (resetArmed) {
+        Leds::cancelArrivalAnimation();
+        Leds::setAll(0, 0, (millis() / 200) % 2 ? 255 : 0);
+        Leds::update();
+    } else if (wasResetArmed) {
+        if (setupPortal) {
+            WifiProv::refreshLeds();
+        } else {
+            repaint();
+        }
+    }
+    wasResetArmed = resetArmed;
+
+    // Failed update shows red briefly, then the color comes back
+    bool otaError = OTA::isShowingError();
+    if (wasOtaError && !otaError) {
+        repaint();
+    }
+    wasOtaError = otaError;
 
     // Local touch controls stay active even without WiFi; only first-time
     // setup disables them (drained so taps don't fire after setup finishes).
@@ -394,8 +454,10 @@ void loop() {
     // Process debounced NVS saves
     Storage::loop();
 
-    // Update animations
-    Leds::updateAnimations();
+    // Update animations (paused while a status display is showing)
+    if (!resetArmed && !otaError) {
+        Leds::updateAnimations();
+    }
 
     // Heartbeat diagnostics
     unsigned long now = millis();

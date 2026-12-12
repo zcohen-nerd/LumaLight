@@ -43,13 +43,15 @@ namespace Leds {
     // =====================================================
     // Flash + wipe animation when color received from paired lamp
     void playArrivalAnimation(uint8_t r, uint8_t g, uint8_t b);
+    void cancelArrivalAnimation();  // Call before showing a newer color
     bool isArrivalAnimationActive();
     void updateArrivalAnimation();  // Call from main loop if not using updateAnimations()
 
     // =====================================================
     // Offline Indicator
     // =====================================================
-    // Subtle red pulse on inner ring when WiFi/MQTT disconnected
+    // Subtle red pulse on inner ring when WiFi or the MQTT broker is unreachable.
+    // Stopping it leaves the ring as is; the caller repaints the color.
     void startOfflineIndicator();
     void stopOfflineIndicator();
     bool isOfflineIndicatorActive();

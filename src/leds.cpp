@@ -126,6 +126,13 @@ namespace Leds {
         Serial.printf("[LED] Arrival animation started for color (%d,%d,%d)\n", r, g, b);
     }
 
+    void cancelArrivalAnimation() {
+        arrivalAnimActive = false;
+        if (currentPriority == PRIORITY_SYNC) {
+            currentPriority = PRIORITY_NONE;
+        }
+    }
+
     bool isArrivalAnimationActive() {
         return arrivalAnimActive;
     }

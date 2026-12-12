@@ -8,7 +8,9 @@
  * Gestures (thresholds configurable in config.h):
  *   - Single tap: Quick touch < TOUCH_TAP_MAX_MS (default 500ms)
  *   - Double tap: Two taps within TOUCH_DOUBLE_WINDOW_MS (default 400ms)
- *   - Very long press: Hold for TOUCH_VERY_LONG_MS (default 5s, clears WiFi creds)
+ *   - Very long press: Hold for TOUCH_VERY_LONG_MS (default 5s), then let go
+ *     before TOUCH_STUCK_RESET_MS (default 8s). Clears WiFi creds, so it only
+ *     counts on release: a stuck or covered sensor never lets go in time.
  *
  * Features:
  *   - Adaptive baseline (rolling average of idle readings)
@@ -39,7 +41,19 @@ namespace Touch {
     static bool dbl = false;
     static bool veryLongp = false;
     static bool pendingSingle = false;
-    static bool veryLongFired = false;
+
+    // Very long press released, waiting to confirm the finger is really gone
+    static bool pendingVeryLong = false;
+    static unsigned long pendingVeryLongTime = 0;
+
+    // Held long enough that letting go now triggers the very long press
+    static bool veryLongArmed = false;
+
+    static unsigned long lastUpdateTime = 0;
+
+    // Most recent touch of any length, for touchedWithin()
+    static bool everTouched = false;
+    static unsigned long lastTouchTime = 0;
 
     // Adaptive baseline
     static uint16_t baseline = 0;
@@ -52,6 +66,8 @@ namespace Touch {
     static int baselineWindowIndex = 0;
     static int baselineWindowCount = 0;  // How many valid samples we have
     static unsigned long lastBaselineSample = 0;
+    static const int UNCOVERED_SAMPLES = 5;  // 0.5s of high readings = pad uncovered
+    static int uncoveredCount = 0;
     
     // Debug timing
     static unsigned long lastDebugPrint = 0;
@@ -93,6 +109,15 @@ namespace Touch {
 
         if (baseline == 0) baseline = value;
 
+        // If the main loop stalled mid-touch, the finger may have lifted and
+        // returned unseen, so the measured duration means nothing. Drop it.
+        if (state == TOUCHING && now - lastUpdateTime > TOUCH_MAX_GAP_MS) {
+            Serial.println("[TOUCH] Sampling gap during touch, gesture discarded");
+            state = IDLE;
+            veryLongArmed = false;
+        }
+        lastUpdateTime = now;
+
         // Detect touch: value significantly below baseline
         bool touching = (value < (int)(baseline - TOUCH_MARGIN));
         // Release: require value to come back up by TOUCH_RELEASE_MARGIN counts
@@ -106,7 +131,21 @@ namespace Touch {
             // Only sample at intervals to spread samples across 10 seconds
             if (now - lastBaselineSample >= BASELINE_SAMPLE_INTERVAL_MS) {
                 lastBaselineSample = now;
-                
+
+                // A reading well above baseline means the baseline was learned
+                // with the pad covered (stuck recovery, hand on it at power-on).
+                // Start over from the uncovered level; averaging up to it would
+                // leave taps undetected for about 10 seconds.
+                bool uncovered = value >= (int)(baseline + TOUCH_MARGIN - TOUCH_RELEASE_MARGIN);
+                uncoveredCount = uncovered ? uncoveredCount + 1 : 0;
+                if (uncoveredCount >= UNCOVERED_SAMPLES) {
+                    Serial.printf("[TOUCH] Pad uncovered, baseline %d -> %d\n", baseline, value);
+                    uncoveredCount = 0;
+                    baselineWindowIndex = 0;
+                    baselineWindowCount = 0;
+                    baseline = value;
+                }
+
                 // Add current reading to circular buffer
                 baselineWindow[baselineWindowIndex] = value;
                 baselineWindowIndex = (baselineWindowIndex + 1) % BASELINE_WINDOW_SIZE;
@@ -134,25 +173,31 @@ namespace Touch {
             }
         }
         
-        // STUCK STATE RECOVERY: If stuck in TOUCHING for too long, force reset
-        // baseline to current value and return to IDLE. This handles cases where
-        // baseline drifted or resistor topology changed. Must be longer than the
-        // very-long-press gesture or that gesture becomes unreachable.
+        // STUCK STATE RECOVERY: If stuck in TOUCHING for too long, accept the
+        // current reading as the new idle level and return to IDLE. This handles
+        // cases where baseline drifted or something is resting on the pad. Must be
+        // longer than the very-long-press gesture or that gesture becomes unreachable.
         static_assert(TOUCH_STUCK_RESET_MS > TOUCH_VERY_LONG_MS,
                       "Stuck-state recovery would fire before the very-long-press gesture");
         if (state == TOUCHING && (now - touchStartTime > TOUCH_STUCK_RESET_MS)) {
             Serial.printf("[TOUCH] STUCK STATE DETECTED (%dms) - raw=%d, baseline=%d, forcing IDLE\n",
                           TOUCH_STUCK_RESET_MS, value, baseline);
             baseline = value;  // Reset baseline to current reading
+            // Drop the old samples too, or their average would pull the baseline
+            // straight back up and the pad would read as touched again.
+            baselineWindowIndex = 0;
+            baselineWindowCount = 0;
             state = IDLE;
-            veryLongFired = false;
+            veryLongArmed = false;
+            return;  // `touching` was computed from the old baseline
         }
 
         if (state == IDLE) {
             if (touching) {
                 state = TOUCHING;
                 touchStartTime = now;
-                veryLongFired = false;
+                everTouched = true;
+                lastTouchTime = now;
                 Serial.printf("[TOUCH] >>> TOUCH DETECTED raw=%d, threshold=%d <<<\n", value, baseline - TOUCH_MARGIN);
             }
         } else if (state == TOUCHING) {
@@ -175,18 +220,32 @@ namespace Touch {
                         Serial.println("[TOUCH] >>> TAP pending (waiting for double) <<<");
                     }
                     lastTapTime = now;
+                } else if (duration >= TOUCH_VERY_LONG_MS) {
+                    pendingVeryLong = true;
+                    pendingVeryLongTime = now;
                 }
-                // Very long press already fired while held, no action on release
 
                 state = IDLE;
-                veryLongFired = false;
+                veryLongArmed = false;
             } else {
-                // Still touching - check for very long press (WiFi credential clear)
-                if (!veryLongFired && duration >= TOUCH_VERY_LONG_MS) {
-                    veryLongp = true;
-                    veryLongFired = true;
-                    Serial.println("[TOUCH] VERY LONG press detected (WiFi credential clear)");
+                // Still touching - cue the user that letting go now resets WiFi
+                if (!veryLongArmed && duration >= TOUCH_VERY_LONG_MS) {
+                    veryLongArmed = true;
+                    Serial.println("[TOUCH] Very long press armed - release now to clear WiFi credentials");
                 }
+            }
+        }
+
+        // Confirm a very long press only once the pad has stayed clear, so a
+        // reading hovering around the threshold can't wipe the credentials.
+        if (pendingVeryLong) {
+            if (touching) {
+                pendingVeryLong = false;
+                Serial.println("[TOUCH] Very long press cancelled (touched again)");
+            } else if (now - pendingVeryLongTime >= TOUCH_VERY_LONG_CONFIRM_MS) {
+                pendingVeryLong = false;
+                veryLongp = true;
+                Serial.println("[TOUCH] VERY LONG press confirmed (WiFi credential clear)");
             }
         }
 
@@ -214,5 +273,13 @@ namespace Touch {
         bool t = veryLongp;
         veryLongp = false;
         return t;
+    }
+
+    bool veryLongPressArmed() {
+        return veryLongArmed || pendingVeryLong;
+    }
+
+    bool touchedWithin(unsigned long ms) {
+        return everTouched && millis() - lastTouchTime < ms;
     }
 }
